@@ -12,6 +12,8 @@ concurrency:
 
 jobs:
   deploy:
+    # Only the instance that owns the server sets this repository variable.
+    if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
