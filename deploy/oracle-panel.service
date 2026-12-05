@@ -11,8 +11,12 @@ Restart=on-failure
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1
 PrivateTmp=true
-# Commands started from the panel (incl. sudo apt) live in this cgroup, so leave headroom on the 1 GB VM.
+# Local commands share this cgroup; reserve headroom for the OS and other services.
+MemoryHigh=192M
 MemoryMax=300M
+CPUQuota=50%
+TasksMax=64
+UMask=0077
 # NoNewPrivileges is deliberately absent: the panel needs sudo for systemctl, kill and journalctl.
 
 [Install]

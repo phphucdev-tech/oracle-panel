@@ -1,7 +1,8 @@
 {
   "mode": "local",
   "listen_port": 47620,
-  "sample_interval_sec": 2,
+  "sample_interval_sec": 5,
+  "servers_path": "~/.config/oracle-panel/servers.json",
   "log_path": "~/.local/state/oracle-panel/panel.log",
   "public": {
     "allowed_origins": ["https://phphucdev-tech.github.io"],

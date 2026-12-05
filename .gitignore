@@ -4,3 +4,6 @@ known_hosts
 *.log
 __pycache__/
 *.pyc
+*.key
+oracle_ssh_key
+servers.private.json

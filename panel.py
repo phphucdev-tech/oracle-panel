@@ -3,7 +3,7 @@
 Two deployments, picked by config:
   * desktop  ("mode": "ssh")   – runs on your PC, reaches the server over one SSH link, UI on 127.0.0.1 only.
   * server   ("mode": "local") – runs on the server itself behind a Cloudflare tunnel; the UI is served from
-                                 GitHub Pages and every API call needs a password + TOTP login ("public" block).
+                                 GitHub Pages and every API call needs a TOTP-only login ("public" block).
 
 Run: python panel.py [--no-browser] [--config config.json]
 """
@@ -20,6 +20,7 @@ import webbrowser
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qsl, urlsplit
@@ -27,7 +28,7 @@ from urllib.parse import parse_qsl, urlsplit
 from auth import AuthConfigError, AuthSecrets, LoginGate
 from metrics import Sampler
 from remote_ops import RemoteOps, ValidationError
-from runner import CommandTimeout, LocalRunner, Runner, RunnerError
+from runner import CommandTimeout, LocalRunner, OpenSshRunner, Runner, RunnerError
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
@@ -36,7 +37,7 @@ KNOWN_HOSTS_PATH = APP_DIR / "known_hosts"
 BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 47620
 MAX_BODY_BYTES = 64 * 1024
-MAX_PASSWORD_CHARS = 256
+MAX_OTP_CHARS = 64
 TOKEN_PLACEHOLDER = "__PANEL_TOKEN__"
 CORS_MAX_AGE_SEC = "600"
 LIVE_STREAM_PATH = "/api/live/stream"
@@ -45,6 +46,19 @@ LIVE_STREAM_PATH = "/api/live/stream"
 STREAM_KEEPALIVE_SEC = 5
 STREAM_WRITE_TIMEOUT_SEC = 15
 MAX_LIVE_STREAMS = 16           # each open tab holds one server thread
+MAX_HTTP_CONNECTIONS = 24
+REQUEST_TIMEOUT_SEC = 10
+LOG_MAX_BYTES = 1024 * 1024
+LOG_BACKUPS = 3
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                               "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+                               "base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    "X-Frame-Options": "DENY",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
                  ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml"}
 
@@ -52,6 +66,36 @@ LOG = logging.getLogger("panel")
 AUDIT = logging.getLogger("audit")
 
 Route = Callable[[dict], dict]
+
+
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """Bound slow clients and concurrent requests on the small VM."""
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self._slots = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(REQUEST_TIMEOUT_SEC)
+        return connection, address
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 @dataclass
@@ -100,19 +144,35 @@ def build_app(config: dict, runner: Runner, port: int) -> PanelApp:
     )
 
 
-def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
+def make_handler(app: PanelApp, servers: dict[str, PanelApp] | None = None) -> type[BaseHTTPRequestHandler]:
+    servers = servers or {"default": app}
+    default_app = app
+
     class PanelHandler(BaseHTTPRequestHandler):
+        app = default_app
+
         server_version = "OraclePanel/1.1"
 
         def log_message(self, fmt: str, *args: object) -> None:
             LOG.debug("%s - %s", self.address_string(), fmt % args)
 
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except (ConnectionError, TimeoutError) as exc:
+                LOG.debug("HTTP client disconnected: %s", exc)
+
         # ---------- response helpers ----------
+        def end_headers(self) -> None:
+            for name, value in SECURITY_HEADERS.items():
+                self.send_header(name, value)
+            super().end_headers()
+
         def _cors_headers(self) -> None:
             origin = self.headers.get("Origin", "")
-            if origin in app.allowed_origins:
+            if origin in self.app.allowed_origins:
                 self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Panel-Token")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Panel-Token, X-Panel-Server")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Max-Age", CORS_MAX_AGE_SEC)
             self.send_header("Vary", "Origin")
@@ -122,8 +182,6 @@ def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
             self._cors_headers()
             self.end_headers()
             self.wfile.write(body)
@@ -133,8 +191,8 @@ def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
                        "application/json; charset=utf-8")
 
         def _send_unauthorized(self) -> None:
-            status = HTTPStatus.UNAUTHORIZED if app.login_gate else HTTPStatus.FORBIDDEN
-            self._send_json(status, {"error": "Cần đăng nhập lại" if app.login_gate else "Phiên hết hạn, tải lại trang"})
+            status = HTTPStatus.UNAUTHORIZED if self.app.login_gate else HTTPStatus.FORBIDDEN
+            self._send_json(status, {"error": "Cần đăng nhập lại" if self.app.login_gate else "Phiên hết hạn, tải lại trang"})
 
         # ---------- request guards ----------
         def _client_id(self) -> str:
@@ -146,21 +204,28 @@ def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
             return token.strip() if scheme.lower() == "bearer" else ""
 
         def _authorized(self) -> bool:
-            if app.login_gate is not None:
-                return app.login_gate.session_valid(self._bearer_token())
+            if self.app.login_gate is not None:
+                return self.app.login_gate.session_valid(self._bearer_token())
             supplied = self.headers.get("X-Panel-Token", "")
-            return bool(app.desktop_token) and secrets.compare_digest(supplied, app.desktop_token)
+            return bool(self.app.desktop_token) and secrets.compare_digest(supplied, self.app.desktop_token)
 
         def _host_allowed(self) -> bool:
+            server_id = self.headers.get("X-Panel-Server", next(iter(servers)))
+            if server_id not in servers:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unknown server"})
+                return False
+            self.app = servers[server_id]
             # Blocks DNS rebinding: a foreign site resolving to 127.0.0.1 still sends its own Host header.
-            if self.headers.get("Host", "") in app.allowed_hosts:
+            if self.headers.get("Host", "") in self.app.allowed_hosts:
                 return True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Host không hợp lệ"})
             return False
 
         # ---------- verbs ----------
         def do_OPTIONS(self) -> None:
-            allowed = self.headers.get("Origin", "") in app.allowed_origins
+            if not self._host_allowed():
+                return
+            allowed = self.headers.get("Origin", "") in self.app.allowed_origins
             self._send(HTTPStatus.NO_CONTENT if allowed else HTTPStatus.FORBIDDEN, b"", "text/plain")
 
         def do_GET(self) -> None:
@@ -168,33 +233,41 @@ def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
                 return
             url = urlsplit(self.path)
             if url.path == "/api/health":
-                self._send_json(HTTPStatus.OK, {"ok": True, "login_required": app.login_gate is not None})
+                self._send_json(HTTPStatus.OK, {"ok": True, "login_required": self.app.login_gate is not None})
             elif url.path == LIVE_STREAM_PATH:
                 self._stream_live()
             elif url.path.startswith("/api/"):
-                self._dispatch(app.get_routes, url.path, dict(parse_qsl(url.query)))
+                self._dispatch(self.app.get_routes, url.path, dict(parse_qsl(url.query)))
             else:
                 self._serve_static(url.path)
 
         def do_POST(self) -> None:
             if not self._host_allowed():
                 return
+            origin = self.headers.get("Origin")
+            same_origin = {f"http://{self.headers.get('Host')}", f"https://{self.headers.get('Host')}"}
+            if origin and origin not in self.app.allowed_origins | same_origin:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Origin not allowed"})
+                return
             path = urlsplit(self.path).path
+            if path != "/api/login" and not self._authorized():
+                self._send_unauthorized()
+                return
             body = self._read_json_body()
             if body is None:
                 return
             if path == "/api/login":
                 self._login(body)
             elif path == "/api/logout":
-                if app.login_gate is not None:
-                    app.login_gate.logout(self._bearer_token())
+                if self.app.login_gate is not None:
+                    self.app.login_gate.logout(self._bearer_token())
                 self._send_json(HTTPStatus.OK, {"ok": True})
             else:
-                self._dispatch(app.post_routes, path, body, audit=True)
+                self._dispatch(self.app.post_routes, path, body, audit=True)
 
         # ---------- handlers ----------
         def _login(self, body: dict) -> None:
-            gate = app.login_gate
+            gate = self.app.login_gate
             if gate is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Bản desktop không cần đăng nhập"})
                 return
@@ -203,25 +276,36 @@ def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
             if wait_sec:
                 self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": f"Sai quá nhiều lần. Thử lại sau {wait_sec // 60 + 1} phút."})
                 return
-            password, otp = body.get("password"), body.get("otp")
-            if not isinstance(password, str) or not isinstance(otp, str) or len(password) > MAX_PASSWORD_CHARS:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Thiếu mật khẩu hoặc mã 2FA"})
+            otp = body.get("otp")
+            if not isinstance(otp, str) or len(otp) > MAX_OTP_CHARS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Thiếu mã OTP hợp lệ"})
                 return
-            session = gate.login(client, password, otp)
+            session = gate.login(client, otp)
             if session is None:
                 AUDIT.warning("login FAILED from %s", client)
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sai mật khẩu hoặc mã 2FA (mã chỉ dùng được một lần)"})
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sai mã OTP (mã chỉ dùng được một lần)"})
                 return
             AUDIT.info("login ok from %s", client)
             self._send_json(HTTPStatus.OK, {"token": session[0], "expires_at": session[1]})
 
         def _read_json_body(self) -> dict | None:
-            length = int(self.headers.get("Content-Length") or 0)
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid request framing"})
+                return None
+            raw_length = lengths[0]
+            if not raw_length.isascii() or not raw_length.isdigit() or len(raw_length) > 8:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                return None
+            length = int(raw_length)
             if length <= 0 or length > MAX_BODY_BYTES:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Body trống hoặc quá lớn"})
                 return None
             try:
                 parsed = json.loads(self.rfile.read(length))
+            except TimeoutError:
+                self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "Request body timed out"})
+                return None
             except (json.JSONDecodeError, UnicodeDecodeError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Body không phải JSON"})
                 return None
@@ -239,7 +323,7 @@ def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Không có endpoint {path}"})
                 return
             if audit:
-                AUDIT.info("%s from %s", path, self._client_id())
+                AUDIT.info("%s server=%s from %s", path, self.app.runner.label, self._client_id())
             try:
                 self._send_json(HTTPStatus.OK, handler(params))
             except ValidationError as exc:
@@ -256,7 +340,7 @@ def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
             if not self._authorized():
                 self._send_unauthorized()
                 return
-            if not app.stream_slots.acquire(blocking=False):
+            if not self.app.stream_slots.acquire(blocking=False):
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Quá nhiều tab đang mở panel, đóng bớt rồi tải lại"})
                 return
             try:
@@ -265,19 +349,18 @@ def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
                 self.connection.settimeout(STREAM_WRITE_TIMEOUT_SEC)
                 seen_version = -1
                 while self._authorized():
-                    seen_version, snapshot = app.sampler.wait_for_update(seen_version, STREAM_KEEPALIVE_SEC)
+                    seen_version, snapshot = self.app.sampler.wait_for_update(seen_version, STREAM_KEEPALIVE_SEC)
                     self.wfile.write(b"data: " + json.dumps(snapshot, ensure_ascii=False).encode("utf-8") + b"\n\n")
                     self.wfile.flush()
             except OSError as exc:   # BrokenPipe/ConnectionReset/timeout: the tab closed or the network dropped
                 LOG.debug("live stream to %s closed: %s", self._client_id(), exc)
             finally:
-                app.stream_slots.release()
+                self.app.stream_slots.release()
 
         def _write_stream_head(self) -> None:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Accel-Buffering", "no")
             self._cors_headers()
             self.end_headers()
@@ -291,8 +374,8 @@ def make_handler(app: PanelApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Không tìm thấy"})
                 return
             body = target.read_bytes()
-            if target.name == "index.html" and app.desktop_token:
-                body = body.replace(TOKEN_PLACEHOLDER.encode(), app.desktop_token.encode())
+            if target.name == "index.html" and self.app.desktop_token:
+                body = body.replace(TOKEN_PLACEHOLDER.encode(), self.app.desktop_token.encode())
             self._send(HTTPStatus.OK, body, content_type)
 
     return PanelHandler
@@ -309,16 +392,47 @@ def load_config(path: Path) -> dict:
             raise SystemExit(f"Cấu hình thiếu khóa: {', '.join(sorted(missing))}")
         if not Path(config["key_path"]).is_file():
             raise SystemExit(f"Không thấy SSH key: {config['key_path']}")
+    if config.get("servers_path"):
+        server_path = Path(config["servers_path"]).expanduser()
+        try:
+            config["servers"] = json.loads(server_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"Cannot read server inventory: {exc}") from exc
     return config
 
 
 def build_runner(config: dict) -> Runner:
     if config.get("mode", "ssh") == "local":
         return LocalRunner()
+    if config.get("mode") == "openssh":
+        return OpenSshRunner(config)
     # Imported lazily so the server deployment runs on the stdlib alone (no paramiko there).
     from ssh_link import SshLink, SshTarget
     return SshLink(SshTarget(host=config["host"], port=int(config.get("port", 22)), user=config["user"],
                              key_path=Path(config["key_path"]), known_hosts_path=KNOWN_HOSTS_PATH))
+
+
+
+def build_servers(config: dict, port: int) -> dict[str, PanelApp]:
+    inventory = config.get("servers", [{"id": "default", "name": "Server", **config}])
+    if not isinstance(inventory, list) or not 1 <= len(inventory) <= 8:
+        raise SystemExit("Server inventory must contain 1..8 entries")
+    servers: dict[str, PanelApp] = {}
+    labels = []
+    for target in inventory:
+        server_id = target.get("id")
+        if not isinstance(server_id, str) or not server_id or server_id in servers:
+            raise SystemExit("Server IDs must be nonempty and unique")
+        runner = build_runner(target)
+        servers[server_id] = build_app(config, runner, port)
+        labels.append({"id": server_id, "name": target.get("name", server_id)})
+    default_app = next(iter(servers.values()))
+    for server_app in servers.values():
+        server_app.login_gate = default_app.login_gate
+        server_app.desktop_token = default_app.desktop_token
+        server_app.stream_slots = default_app.stream_slots
+        server_app.get_routes["/api/servers"] = lambda _query: {"servers": labels}
+    return servers
 
 
 def setup_logging(log_path: Path) -> None:
@@ -327,7 +441,7 @@ def setup_logging(log_path: Path) -> None:
         sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler = RotatingFileHandler(log_path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
     console_handler = logging.StreamHandler(sys.stderr)
     for handler in (file_handler, console_handler):
         handler.setFormatter(formatter)
@@ -344,14 +458,16 @@ def main() -> None:
     config = load_config(args.config)
     setup_logging(Path(config.get("log_path", LOG_PATH)).expanduser())
     port = int(config.get("listen_port", DEFAULT_PORT))
-    runner = build_runner(config)
-    app = build_app(config, runner, port)
+    servers = build_servers(config, port)
+    app = next(iter(servers.values()))
+    runner = app.runner
     try:
-        server = ThreadingHTTPServer((BIND_HOST, port), make_handler(app))
+        server = BoundedHTTPServer((BIND_HOST, port), make_handler(app, servers))
     except OSError as exc:
         raise SystemExit(f"Cổng {port} đang bận ({exc}). Panel có thể đang chạy rồi: http://{BIND_HOST}:{port}") from exc
     server.daemon_threads = True
-    app.sampler.start()
+    for server_app in servers.values():
+        server_app.sampler.start()
     url = f"http://{BIND_HOST}:{port}/"
     LOG.info("Oracle Panel %s -> %s  (%s)", runner.label, url, "public, cần đăng nhập" if app.login_gate else "desktop")
     if not args.no_browser:
@@ -362,8 +478,9 @@ def main() -> None:
         LOG.info("Đang dừng...")
     finally:
         server.server_close()
-        app.sampler.stop()
-        runner.close()
+        for server_app in servers.values():
+            server_app.sampler.stop()
+            server_app.runner.close()
 
 
 if __name__ == "__main__":

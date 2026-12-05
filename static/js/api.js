@@ -7,6 +7,8 @@ const API_BASE = IS_DESKTOP || location.origin === new URL(REMOTE_API_BASE).orig
 const SESSION_STORAGE_KEY = 'oracle-panel.session';
 const DEFAULT_TIMEOUT_MS = 25000;
 const HTTP_UNAUTHORIZED = 401;
+export const selectedServer = new URLSearchParams(location.search).get('server') || '';
+const GLOBAL_ENDPOINTS = new Set(['/api/login', '/api/logout', '/api/servers']);
 
 export class ApiError extends Error {
   constructor(message, status) {
@@ -61,7 +63,11 @@ function toApiError(error, timeoutMs) {
 
 async function openResponse(path, init, signal, timeoutMs) {
   try {
-    return await fetch(API_BASE + path, { ...init, headers: { ...authHeaders(), ...(init.headers || {}) }, signal });
+    const serverHeaders = selectedServer && !GLOBAL_ENDPOINTS.has(path.split('?')[0])
+      ? { 'X-Panel-Server': selectedServer } : {};
+    return await fetch(API_BASE + path, {
+      ...init, headers: { ...authHeaders(), ...serverHeaders, ...(init.headers || {}) }, signal,
+    });
   } catch (error) {
     throw toApiError(error, timeoutMs);
   }
@@ -148,8 +154,8 @@ export function apiPost(path, body, options = {}) {
   }, options);
 }
 
-export async function login(password, otp) {
-  const session = await apiPost('/api/login', { password, otp });
+export async function login(otp) {
+  const session = await apiPost('/api/login', { otp });
   writeSession({ token: session.token, expires_at: session.expires_at });
 }
 

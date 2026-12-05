@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import socket
 import subprocess
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -63,3 +64,37 @@ class LocalRunner:
 
     def close(self) -> None:
         """Nothing to release; present for interface parity with SshLink."""
+
+
+class OpenSshRunner:
+    """Use the system SSH client with pinned host keys and no extra Python packages."""
+
+    def __init__(self, config: dict) -> None:
+        self.label = f"{config['user']}@{config['host']}"
+        self._arguments = [
+            "ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
+            "-o", f"UserKnownHostsFile={Path(config['known_hosts_path']).expanduser()}",
+            "-i", str(Path(config['key_path']).expanduser()),
+            "-p", str(int(config.get('port', 22))), self.label,
+        ]
+
+    def run(self, command: str, *, stdin_data: str | None = None, timeout_sec: float = 15.0) -> CommandResult:
+        try:
+            completed = subprocess.run(
+                [*self._arguments, command], input=(stdin_data or "").encode("utf-8"),
+                capture_output=True, timeout=timeout_sec, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CommandTimeout(f"SSH command exceeded {timeout_sec:.0f}s") from exc
+        except OSError as exc:
+            raise RunnerError(f"Cannot start SSH: {exc}") from exc
+        stdout, stdout_cut = decode_capped(completed.stdout)
+        stderr, stderr_cut = decode_capped(completed.stderr)
+        if completed.returncode == 255:
+            raise RunnerError(f"SSH {self.label}: {stderr.strip()}")
+        return CommandResult(completed.returncode, stdout, stderr, stdout_cut or stderr_cut)
+
+    def close(self) -> None:
+        """Each invocation closes its own connection."""

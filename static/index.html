@@ -11,6 +11,7 @@
 </head>
 <body>
   <header class="topbar">
+    <select class="field" id="server-select" aria-label="Máy chủ đang quản lý" hidden></select>
     <div class="host-id">
       <span class="host-id__user" id="host-user">đang kết nối</span>
       <span class="host-id__meta" id="host-meta"></span>
@@ -46,9 +47,7 @@
     <form class="login__box" id="login-form" autocomplete="on">
       <h1 class="login__title">Oracle Panel</h1>
       <p class="muted">API: <span id="login-host"></span></p>
-      <label class="login__field"><span class="label">Mật khẩu</span>
-        <input class="field" type="password" name="password" autocomplete="current-password" required maxlength="256"></label>
-      <label class="login__field"><span class="label">Mã 2FA (Google Authenticator)</span>
+      <label class="login__field"><span class="label">Mã OTP (Google Authenticator)</span>
         <input class="field" name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required placeholder="6 số"></label>
       <p class="login__error" id="login-error" hidden></p>
       <button class="btn btn--primary" type="submit">Đăng nhập</button>

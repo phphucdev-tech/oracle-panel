@@ -1,4 +1,4 @@
-import { apiHostLabel, apiStream, hasSession, login, logout, needsLogin } from './api.js';
+import { apiGet, apiHostLabel, apiStream, hasSession, login, logout, needsLogin, selectedServer } from './api.js';
 import { clockTime, duration } from './fmt.js';
 import { createJournal } from './journal.js';
 import { createOverview } from './overview.js';
@@ -24,6 +24,7 @@ const linkTextEl = document.getElementById('link-text');
 const hostUserEl = document.getElementById('host-user');
 const hostMetaEl = document.getElementById('host-meta');
 const logoutButtonEl = document.getElementById('logout-button');
+const serverSelectEl = document.getElementById('server-select');
 const loginEl = document.getElementById('login');
 const loginFormEl = document.getElementById('login-form');
 const loginErrorEl = document.getElementById('login-error');
@@ -126,7 +127,14 @@ function stopLive() {
   liveController = null;
 }
 
-function startApp() {
+async function startApp() {
+  const { servers } = await apiGet('/api/servers');
+  if (selectedServer && !servers.some((server) => server.id === selectedServer)) {
+    throw new Error('Máy chủ không tồn tại. Hãy mở lại địa chỉ panel không có tham số server.');
+  }
+  serverSelectEl.replaceChildren(...servers.map((server) => new Option(server.name, server.id)));
+  serverSelectEl.value = selectedServer || servers[0].id;
+  serverSelectEl.hidden = servers.length < 2;
   loginEl.hidden = true;
   logoutButtonEl.hidden = !needsLogin();
   isRunning = true;
@@ -142,20 +150,19 @@ function showLogin(message = '') {
   loginErrorEl.hidden = !message;
   loginErrorEl.textContent = message;
   loginEl.hidden = false;
-  loginFormEl.elements.password.focus();
+  loginFormEl.elements.otp.focus();
 }
 
 async function submitLogin(event) {
   event.preventDefault();
-  const { password, otp } = loginFormEl.elements;
+  const { otp } = loginFormEl.elements;
   const submitEl = loginFormEl.querySelector('[type="submit"]');
   submitEl.disabled = true;
   loginErrorEl.hidden = true;
   try {
-    await login(password.value, otp.value);
-    password.value = '';
+    await login(otp.value);
     otp.value = '';
-    startApp();
+    await startApp();
   } catch (error) {
     otp.value = '';
     loginErrorEl.textContent = error.message;
@@ -191,6 +198,12 @@ tabsEl.addEventListener('click', (event) => {
   if (name) showView(name);
 });
 loginFormEl.addEventListener('submit', submitLogin);
+serverSelectEl.addEventListener('change', () => {
+  stopLive();
+  const targetUrl = new URL(location.href);
+  targetUrl.searchParams.set('server', serverSelectEl.value);
+  location.assign(targetUrl.href);
+});
 logoutButtonEl.addEventListener('click', async () => {
   try {
     await logout();
@@ -207,5 +220,6 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('panel:unauthorized', () => showLogin('Phiên đăng nhập đã hết hạn, đăng nhập lại.'));
 
-if (hasSession()) startApp();
-else showLogin();
+if (hasSession()) {
+  try { await startApp(); } catch (error) { showLogin(error.message); }
+} else showLogin();
